@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Medical/biology sample: how a receptor blocker works (illustrative)</title>
+<style>
+  html,body{margin:0;height:100%;background:#041A21;display:flex;align-items:center;justify-content:center;overflow:hidden}
+  canvas{max-width:100vw;max-height:100vh;display:block}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script type="module">
+/* Mechanism-of-action sample, original generic model (no specific drug). 18 s.
+   0-5 s   translucent cells drift; camera pushes toward one cell (fresnel membranes, instanced cells).
+   5-11 s  membrane close-up: signal molecules bind receptors, receptors light up and send a signal inward.
+   11-18 s a blocker molecule occupies one receptor; the next signal molecule cannot bind; that receptor stays quiet.
+   Everything is schematic and not to scale. */
+import * as THREE from 'three';
+const Q = new URLSearchParams(location.search);
+const ASPECT = Q.get('aspect') === '9:16' ? '9:16' : '16:9';
+const W = ASPECT === '9:16' ? 1080 : 1920, H = ASPECT === '9:16' ? 1920 : 1080, PORTRAIT = H > W;
+const stage = document.getElementById('stage'); stage.width = W; stage.height = H; const g2 = stage.getContext('2d');
+const DURATION = 18, FPS = 30, FONT = '"Inter","Helvetica Neue",Arial,sans-serif';
+const SAFE = PORTRAIT ? {l:72,r:1008,t:140,b:1700} : {l:96,r:1824,t:72,b:988};
+const C = { bg0:'#0B3A45', bg1:'#03141A', cell:'#F28FA8', nucleus:'#7A3FA0', membrane:'#E8899E', lipid:'#F6C9D3',
+            receptor:'#2EC4B6', receptorOn:'#7CFFE9', ligand:'#FFD166', drug:'#4C8DFF', signal:'#FFE9A8', text:'#F2F7F8', sub:'#9FBFC6', leader:'#BFF5EC' };
+const clamp=(v,a=0,b=1)=>Math.max(a,Math.min(b,v)), lerp=(a,b,u)=>a+(b-a)*u, seg=(t,a,b)=>clamp((t-a)/(b-a));
+const ease=u=>u<.5?4*u*u*u:1-Math.pow(-2*u+2,3)/2, easeOut=u=>1-Math.pow(1-u,3);
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}}
+const rng = mulberry32(777);
+
+const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true, preserveDrawingBuffer:true});
+renderer.setPixelRatio(1); renderer.setSize(W,H,false); renderer.toneMapping=THREE.ACESFilmicToneMapping; renderer.outputColorSpace=THREE.SRGBColorSpace;
+const camera = new THREE.PerspectiveCamera(PORTRAIT?50:35, W/H, 0.1, 400);
+
+// ---------- fresnel material: bright rim, clear centre (works with InstancedMesh) ----------
+function fresnelMat(color, {power=2.2, base=0.08, rim=0.9}={}){
+  return new THREE.ShaderMaterial({
+    uniforms:{ uColor:{value:new THREE.Color(color)}, uPower:{value:power}, uBase:{value:base}, uRim:{value:rim}, uFade:{value:1} },
+    vertexShader:`varying vec3 vN; varying vec3 vV;
+      void main(){ vec4 wp = vec4(position,1.0);
+        #ifdef USE_INSTANCING
+          wp = instanceMatrix * wp; vN = normalize(normalMatrix * mat3(instanceMatrix) * normal);
+        #else
+          vN = normalize(normalMatrix * normal);
+        #endif
+        vec4 mv = modelViewMatrix * wp; vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }`,
+    fragmentShader:`uniform vec3 uColor; uniform float uPower, uBase, uRim, uFade; varying vec3 vN; varying vec3 vV;
+      void main(){ float f = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), uPower);
+        vec3 col = uColor * (0.55 + 0.9*f) + vec3(1.0)*0.35*pow(f,4.0);
+        gl_FragColor = vec4(col, (uBase + uRim*f) * uFade); }`,
+    transparent:true, depthWrite:false, side:THREE.FrontSide });
+}
+
+// ================= scene A: tissue field of cells =================
+const sceneA = new THREE.Scene();
+const NC = 70, cellMat = fresnelMat(C.cell), nucMat = fresnelMat(C.nucleus,{power:1.4, base:0.35, rim:0.6});
+const cells = new THREE.InstancedMesh(new THREE.SphereGeometry(1,48,32), cellMat, NC);
+const nucs = new THREE.InstancedMesh(new THREE.SphereGeometry(1,32,24), nucMat, NC);
+const CELL = Array.from({length:NC},(_,i)=> i===0 ? {x:0,y:0,z:0,r:2.2,ph:0,sx:1,sy:0.9} :
+  ({x:(rng()-0.5)*40, y:(rng()-0.5)*24, z:-rng()*40+6, r:1.4+rng()*1.4, ph:rng()*6.28, sx:0.85+rng()*0.3, sy:0.8+rng()*0.25}));
+sceneA.add(cells); sceneA.add(nucs);
+sceneA.add(new THREE.AmbientLight(0xffffff, 1));
+const m4 = new THREE.Matrix4(), q4 = new THREE.Quaternion(), v3 = new THREE.Vector3(), s3 = new THREE.Vector3();
+function updateCells(t){
+  CELL.forEach((c,i)=>{
+    const wob = 1 + 0.04*Math.sin(t*1.3 + c.ph);
+    v3.set(c.x + Math.sin(t*0.25+c.ph)*0.6, c.y + Math.cos(t*0.2+c.ph)*0.5, c.z);
+    q4.setFromEuler(new THREE.Euler(c.ph, c.ph*0.5, 0));
+    s3.set(c.r*c.sx*wob, c.r*c.sy/wob, c.r); m4.compose(v3,q4,s3); cells.setMatrixAt(i,m4);
+    s3.set(c.r*0.36, c.r*0.34, c.r*0.36); v3.x += c.r*0.12; m4.compose(v3,q4,s3); nucs.setMatrixAt(i,m4);
+  });
+  cells.instanceMatrix.needsUpdate = true; nucs.instanceMatrix.needsUpdate = true;
+}
+
+// ================= scene B: membrane close-up =================
+const sceneB = new THREE.Scene();
+sceneB.add(new THREE.HemisphereLight(0xffe6ee, 0x0a2a33, 1.1));
+const keyL = new THREE.DirectionalLight(0xfff3e6, 2.0); keyL.position.set(-6,10,8); sceneB.add(keyL);
+const rimL = new THREE.DirectionalLight(0x7fe9ff, 1.6); rimL.position.set(6,2,-10); sceneB.add(rimL);
+const MW = 28, MD = 14;
+function surfY(x,z){ return 0.35*Math.sin(x*0.25) + 0.25*Math.cos(z*0.35+x*0.1); }
+// lipid heads (instanced) on top and bottom leaflets
+const nx = 56, nz = 28, heads = new THREE.InstancedMesh(new THREE.SphereGeometry(0.22,12,8), new THREE.MeshStandardMaterial({color:C.lipid, roughness:0.35}), nx*nz*2);
+let hi = 0; for(let a=0;a<nx;a++) for(let b=0;b<nz;b++) for(const side of [1,-1]){
+  const x=(a/(nx-1)-0.5)*MW + (b%2)*0.25, z=(b/(nz-1)-0.5)*MD; v3.set(x, surfY(x,z)+side*0.6, z); m4.makeTranslation(v3.x,v3.y,v3.z); heads.setMatrixAt(hi++, m4); }
+sceneB.add(heads);
+const core = new THREE.Mesh(new THREE.PlaneGeometry(MW,MD,80,40), new THREE.MeshStandardMaterial({color:'#B8607A', roughness:0.8, transparent:true, opacity:0.85}));
+core.rotation.x=-Math.PI/2; { const p=core.geometry.attributes.position; for(let i=0;i<p.count;i++){ const x=p.getX(i), z=-p.getY(i); p.setZ(i, surfY(x,z)); } core.geometry.computeVertexNormals(); }
+sceneB.add(core);
+// receptors: lathe "vase" proteins spanning the membrane with a pocket on top
+const RX = [-6, 0, 6];
+const receptors = RX.map((x)=>{
+  const g = new THREE.Group(); const prof=[[0,-1.6],[0.9,-1.5],[1.1,-0.6],[0.8,0.2],[1.05,1.0],[0.75,1.5],[0.45,1.25],[0,1.2]].map(([r,y])=>new THREE.Vector2(r,y));
+  const mat = new THREE.MeshStandardMaterial({color:C.receptor, roughness:0.4, emissive:C.receptorOn, emissiveIntensity:0});
+  g.add(new THREE.Mesh(new THREE.LatheGeometry(prof,48), mat));
+  g.position.set(x, surfY(x,0)+0.2, 0); sceneB.add(g); return {g, mat, x};
+});
+const ligGeo = new THREE.SphereGeometry(0.42,24,16), ligMat = new THREE.MeshStandardMaterial({color:C.ligand, roughness:0.3, emissive:C.ligand, emissiveIntensity:0.25});
+// each ligand: start point, target receptor, arrival time; ligand 3 targets the blocked receptor and is turned away
+const LIG = [
+  {from:[-10,7,3], rec:0, tArr:7.2}, {from:[3,8,4], rec:2, tArr:8.4}, {from:[-4,6,-3], rec:1, tArr:14.0, blocked:true}, {from:[12,7,-2], rec:2, tArr:15.6}
+].map(l=>({...l, mesh:(()=>{ const m=new THREE.Mesh(ligGeo,ligMat); sceneB.add(m); return m; })()}));
+// blocker drug: two fused spheres + a short rod, distinct shape and colour
+const drug = new THREE.Group(); { const dm=new THREE.MeshStandardMaterial({color:C.drug, roughness:0.25, emissive:C.drug, emissiveIntensity:0.2});
+  const a=new THREE.Mesh(new THREE.SphereGeometry(0.5,24,16),dm); a.position.x=-0.35; const b=new THREE.Mesh(new THREE.SphereGeometry(0.4,24,16),dm); b.position.x=0.4; drug.add(a,b); }
+sceneB.add(drug);
+// inward signal pulses below activated receptors
+const pulseMat = new THREE.MeshBasicMaterial({color:C.signal, transparent:true});
+const pulses = RX.map(()=>Array.from({length:3},()=>{ const m=new THREE.Mesh(new THREE.SphereGeometry(0.28,16,12), pulseMat.clone()); sceneB.add(m); return m; }));
+// floating debris for depth
+const dust = new THREE.InstancedMesh(new THREE.SphereGeometry(0.08,8,6), new THREE.MeshBasicMaterial({color:'#BFF5EC', transparent:true, opacity:0.35}), 160);
+for(let i=0;i<160;i++){ m4.makeTranslation((rng()-0.5)*40, rng()*14-4, (rng()-0.5)*24); dust.setMatrixAt(i,m4); } sceneB.add(dust);
+
+const POCKET_Y = 1.45;
+function pocket(i){ return new THREE.Vector3(RX[i], surfY(RX[i],0)+0.2+POCKET_Y, 0); }
+function updateB(t){
+  const drugArr = 11.6;
+  // ligands travel with ease-out, wobble deterministically, then sit in the pocket
+  const bound = [false,false,false];
+  for(const l of LIG){
+    const p0 = new THREE.Vector3(...l.from), p1 = pocket(l.rec).add(new THREE.Vector3(0,0.35,0));
+    const t0 = l.tArr - 2.2;
+    if(l.blocked){
+      // approaches, touches the occupied pocket, then is turned away
+      const u = seg(t,t0,l.tArr), back = seg(t,l.tArr,l.tArr+2.0);
+      const near = p1.clone().add(new THREE.Vector3(0,1.0,0));
+      const pos = u<1 ? p0.clone().lerp(near, easeOut(u)) : near.clone().lerp(new THREE.Vector3(p1.x-5,p1.y+7,p1.z+3), easeOut(back));
+      pos.x += Math.sin(t*3+1)*0.12*(1-u); l.mesh.position.copy(pos); l.mesh.visible = t>t0-0.5 && back<1;
+    } else {
+      const u = easeOut(seg(t,t0,l.tArr)); const pos = p0.clone().lerp(p1,u); pos.y += Math.sin(t*3+l.rec)*0.15*(1-u);
+      l.mesh.position.copy(pos); l.mesh.visible = t>t0-0.5; if(t>=l.tArr) bound[l.rec] = true;
+    }
+  }
+  // drug lands on receptor 1 and stays
+  const du = easeOut(seg(t, drugArr-2.4, drugArr));
+  drug.position.copy(new THREE.Vector3(5,9,5).lerp(pocket(1).add(new THREE.Vector3(0,0.35,0)), du)); drug.rotation.set(0, t*0.4*(1-du), 0.3*(1-du));
+  drug.visible = t > drugArr-2.9;
+  receptors.forEach((r,i)=>{ const on = bound[i] ? 0.5 + 0.25*Math.sin(t*6) : 0; r.mat.emissiveIntensity = on; r.mat.color.set(bound[i]?C.receptorOn:C.receptor);
+    const tOn = i===0?7.2:i===2?8.4:99;
+    pulses[i].forEach((m,k)=>{ const ph = ((t - tOn)*0.8 - k*0.33); const u = ph - Math.floor(ph);
+      m.visible = bound[i] && ph>0; m.position.set(r.x, surfY(r.x,0) - 1.6 - u*5.5, 0); m.material.opacity = 1-u; }); });
+  return bound;
+}
+
+// ================= camera + overlay =================
+function project(v){ const p=v.clone().project(camera); return {x:(p.x*0.5+0.5)*W, y:(-p.y*0.5+0.5)*H}; }
+let TEXTS=[];
+function text(str,x,y,{size=34,weight=600,color=C.text,align='left',alpha=1}={}){
+  if(alpha<=0.01) return 0; g2.save(); g2.globalAlpha=alpha; g2.font=`${weight} ${size}px ${FONT}`; g2.fillStyle=color; g2.textAlign=align; g2.textBaseline='middle';
+  g2.shadowColor='rgba(0,0,0,0.6)'; g2.shadowBlur=8; g2.fillText(str,x,y); const w=g2.measureText(str).width; g2.restore();
+  const x0=align==='center'?x-w/2:align==='right'?x-w:x; if(alpha>=0.45) TEXTS.push({text:str,x:x0,y:y-size*0.6,w,h:size*1.2}); return w;
+}
+function callout(world, lx, ly, str, alpha){
+  if(alpha<=0.01) return; const a=project(world); const u=easeOut(alpha);
+  lx=clamp(lx,SAFE.l,SAFE.r); ly=clamp(ly,SAFE.t+40,SAFE.b-40); const right = lx>a.x;
+  g2.save(); g2.globalAlpha=alpha; g2.strokeStyle=C.leader; g2.lineWidth=3; g2.beginPath(); g2.moveTo(a.x,a.y); g2.lineTo(lerp(a.x,lx,u),lerp(a.y,ly,u)); g2.stroke();
+  g2.fillStyle=C.leader; g2.beginPath(); g2.arc(a.x,a.y,7,0,Math.PI*2); g2.fill(); g2.restore();
+  const size = PORTRAIT?40:38; g2.font=`600 ${size}px ${FONT}`; const w=g2.measureText(str).width;
+  let tx = right ? lx+12 : lx-12, al = right?'left':'right'; if(right && tx+w>SAFE.r){tx=SAFE.r; al='right';} if(!right && tx-w<SAFE.l){tx=SAFE.l; al='left';}
+  text(str, tx, ly - size*0.75, {size, alpha, align:al});
+}
+function bg(){ const g=g2.createRadialGradient(W/2,H*0.45,0,W/2,H*0.5,Math.hypot(W,H)*0.6); g.addColorStop(0,C.bg0); g.addColorStop(1,C.bg1); g2.fillStyle=g; g2.fillRect(0,0,W,H); }
+
+function renderAt(t){
+  t=((t%DURATION)+DURATION)%DURATION; TEXTS=[];
+  g2.setTransform(1,0,0,1,0,0); g2.globalAlpha=1; bg();
+  if(t < 5.2){
+    updateCells(t);
+    const u = ease(seg(t,0,5.2));
+    camera.fov = PORTRAIT?50:35; camera.position.set(lerp(6,0.4,u), lerp(3,0.3,u), lerp(PORTRAIT?34:26, 5.2, Math.pow(u,1.6))); camera.lookAt(0,0,0); camera.updateProjectionMatrix(); camera.updateMatrixWorld();
+    cellMat.uniforms.uFade.value = 1 - seg(t,4.6,5.2); nucMat.uniforms.uFade.value = 1 - seg(t,4.6,5.2);
+    renderer.render(sceneA,camera); g2.drawImage(renderer.domElement,0,0,W,H);
+    const ta = seg(t,0.5,1.1)*(1-seg(t,4.0,4.5)), tx = PORTRAIT?W/2:SAFE.l, al = PORTRAIT?'center':'left';
+    text('ILLUSTRATIVE MECHANISM', tx, PORTRAIT?220:120, {size:28, weight:700, color:C.leader, align:al, alpha:ta});
+    text('How a receptor blocker works', tx, PORTRAIT?290:184, {size:PORTRAIT?68:80, weight:800, align:al, alpha:ta});
+    callout(new THREE.Vector3(1.6,1.0,0), PORTRAIT?W*0.78:W*0.70, PORTRAIT?H*0.66:H*0.74, 'One cell', seg(t,1.8,2.3)*(1-seg(t,3.8,4.2)));
+  } else {
+    const bound = updateB(t);
+    const u = ease(seg(t,5.2,9.5)), v = ease(seg(t,10.0,12.0)), w = ease(seg(t,15.8,18));
+    camera.fov = PORTRAIT?58:36;
+    const dist = (PORTRAIT?30:24) * (1 - 0.18*u) * (1 - 0.10*v + 0.18*w);
+    const az = lerp(-0.55,-0.25,u) + lerp(0,0.15,v), el = lerp(0.42,0.30,u);
+    const target = new THREE.Vector3(lerp(-1,0,u), PORTRAIT? 0.2 : 0.8, 0);
+    camera.position.set(target.x+Math.sin(az)*Math.cos(el)*dist, target.y+Math.sin(el)*dist, target.z+Math.cos(az)*Math.cos(el)*dist);
+    camera.lookAt(target); camera.updateProjectionMatrix(); camera.updateMatrixWorld();
+    renderer.render(sceneB,camera); g2.drawImage(renderer.domElement,0,0,W,H);
+    // dip from the cell into the membrane
+    const dip = 1 - seg(t,5.2,5.8); if(dip>0){ g2.globalAlpha=dip; g2.fillStyle=C.cell; g2.fillRect(0,0,W,H); g2.globalAlpha=1; }
+    const tx = PORTRAIT?W/2:SAFE.l, al = PORTRAIT?'center':'left';
+    text(t<11?'Signal molecules switch receptors on':'A blocker sits in the receptor first', tx, PORTRAIT?220:120, {size:PORTRAIT?52:60, weight:800, align:al, alpha:seg(t,5.8,6.4)*(1-seg(t,10.6,11.0)) + seg(t,11.2,11.8)*(1-seg(t,17.4,17.8))});
+    const la = (a,b)=>seg(t,a,a+0.5)*(1-seg(t,b,b+0.4));
+    callout(PORTRAIT ? new THREE.Vector3(2.5,surfY(2.5,4)+0.7,4) : new THREE.Vector3(8.5,surfY(8.5,4)+0.7,4), PORTRAIT?W*0.70:W*0.80, PORTRAIT?H*0.72:H*0.80, 'Cell membrane', la(6.2,10.6));
+    callout(pocket(0).add(new THREE.Vector3(-0.9,-1.0,0)), PORTRAIT?W*0.18:W*0.24, PORTRAIT?H*0.33:H*0.30, 'Receptor', la(6.6,10.6));
+    callout(LIG[1].mesh.position.clone(), PORTRAIT?W*0.82:W*0.80, PORTRAIT?H*0.30:H*0.26, 'Signal molecule', la(7.0,10.6)*(LIG[1].mesh.visible?1:0));
+    callout(drug.position.clone(), PORTRAIT?W*0.80:W*0.74, PORTRAIT?H*0.30:H*0.24, 'Blocker (drug)', la(11.4,17.2));
+    if(t>13.8 && t<17.4){ const p=project(pocket(1).add(new THREE.Vector3(0,2.2,0))); text('No room to bind', p.x, p.y-40, {size:PORTRAIT?38:36, weight:700, color:C.ligand, align:'center', alpha:seg(t,13.9,14.3)*(1-seg(t,16.8,17.2))}); }
+  }
+  // persistent disclaimer on a soft dark band for legibility
+  { const bh = PORTRAIT?260:150; const gb=g2.createLinearGradient(0,H-bh,0,H); gb.addColorStop(0,'rgba(3,20,26,0)'); gb.addColorStop(1,'rgba(3,20,26,0.85)'); g2.fillStyle=gb; g2.fillRect(0,H-bh,W,bh); }
+  text('Illustrative model · not to scale · educational, not medical advice', PORTRAIT?W/2:SAFE.r, PORTRAIT?SAFE.b-10:SAFE.b-12, {size:24, weight:500, color:C.sub, align:PORTRAIT?'center':'right', alpha:seg(t,0.8,1.4)});
+  const f=Math.max(1-seg(t,0,0.35), seg(t,17.6,18)); if(f>0){ g2.globalAlpha=f; g2.fillStyle=C.bg1; g2.fillRect(0,0,W,H); g2.globalAlpha=1; }
+}
+window.__scene = { duration:DURATION, fps:FPS, width:W, height:H, renderAt, ready:(document.fonts?document.fonts.ready:Promise.resolve()),
+  events:[{t:0.3,sfx:'fluid_ambience',gain:0.35},{t:4.6,sfx:'soft_dive',gain:0.6},{t:7.2,sfx:'bind_click',gain:0.5},{t:8.4,sfx:'bind_click',gain:0.5},
+          {t:11.6,sfx:'dock_thunk',gain:0.6},{t:14.0,sfx:'deflect_blip',gain:0.5},{t:15.6,sfx:'bind_click',gain:0.4}],
+  texts:(t)=>{renderAt(t); return TEXTS.slice();} };
+if(Q.get('capture')!=='1'){ const t0=performance.now(); const loop=(n)=>{renderAt(((n-t0)/1000)%DURATION); requestAnimationFrame(loop);}; requestAnimationFrame(loop); } else renderAt(0);
+</script>
+</body>
+</html>
