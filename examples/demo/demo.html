@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Medical 3D demo - how insulin lets glucose into a muscle cell (illustrative)</title>
+<style>
+  html,body{margin:0;height:100%;background:#041A21;display:flex;align-items:center;justify-content:center;overflow:hidden}
+  canvas{max-width:100vw;max-height:100vh;display:block}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script type="module">
+/* Medical-3D demo film, 36 s, 30 fps, 16:9. Picture only (captions come from cc.srt). Schematic, not to scale.
+   Physiology (no drug, no treatment or dosing): insulin binds its receptor on a muscle cell, the signal moves
+   GLUT4 transporters (carried in vesicles) to the membrane, glucose enters through them. Then the same process
+   with a weak response (insulin resistance, simplified): fewer transporters arrive, glucose stays outside.
+     A1 0.0-3.1   HOOK       push through a field of cells with glucose around them, dip into the membrane: "LOCKED OUT?"
+     A2 3.1-10.0  SETUP      membrane wide: glucose bounces off the bilayer; insulin receptors labelled
+     A3 10.0-20.4 MECHANISM  insulin binds (receptor glows), camera sinks below the membrane, signal pulses, vesicles carry GLUT4 up and fuse
+     A4 20.4-26.3 TURN       cross-section: glucose passes through GLUT4 into the cell, "INSULIN MOVES THE DOORS"
+     A5 26.3-32.5 PAYOFF     same view, same insulin, weak response: one transporter arrives, most glucose stays out
+     A6 32.5-36.0 OUT        pull back, disclaimer */
+import * as THREE from 'three';
+const Q = new URLSearchParams(location.search);
+const PORTRAIT = Q.get('aspect') === '9:16';
+const W = PORTRAIT ? 1080 : 1920, H = PORTRAIT ? 1920 : 1080;
+const stage = document.getElementById('stage'); stage.width = W; stage.height = H; const g2 = stage.getContext('2d');
+const DURATION = 36, FPS = 30, FONT = '"Inter","Helvetica Neue",Arial,sans-serif';
+const SAFE = PORTRAIT ? {l:72,r:1008,t:140,b:1700} : {l:96,r:1824,t:72,b:988};
+const CCB = PORTRAIT ? 1480 : 900;   // caption band starts here
+const C = { bg0:'#0B3A45', bg1:'#03141A', cell:'#F28FA8', nucleus:'#7A3FA0', lipid:'#F6C9D3', core:'#B8607A',
+            receptor:'#2EC4B6', receptorOn:'#7CFFE9', insulin:'#FFB547', glucose:'#FFF1B8', glut:'#9C8CFF', vesicle:'#E9A6FF',
+            signal:'#FFE9A8', text:'#F2F7F8', sub:'#9FBFC6', leader:'#BFF5EC', warn:'#FF9F7A' };
+const clamp=(v,a=0,b=1)=>Math.max(a,Math.min(b,v)), lerp=(a,b,u)=>a+(b-a)*u, seg=(t,a,b)=>clamp((t-a)/(b-a));
+const ease=u=>u<.5?4*u*u*u:1-Math.pow(-2*u+2,3)/2, easeOut=u=>1-Math.pow(1-u,3);
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}}
+const V = (x,y,z) => new THREE.Vector3(x,y,z);
+
+const renderer = new THREE.WebGLRenderer({antialias:Q.get('aa') === '1', alpha:true, preserveDrawingBuffer:true});
+renderer.setPixelRatio(1); renderer.setSize(W,H,false); renderer.toneMapping=THREE.ACESFilmicToneMapping; renderer.outputColorSpace=THREE.SRGBColorSpace;
+const camera = new THREE.PerspectiveCamera(PORTRAIT?50:36, W/H, 0.1, 400);
+
+function fresnelMat(color, {power=2.2, base=0.08, rim=0.9}={}){
+  return new THREE.ShaderMaterial({
+    uniforms:{ uColor:{value:new THREE.Color(color)}, uPower:{value:power}, uBase:{value:base}, uRim:{value:rim}, uFade:{value:1} },
+    vertexShader:`varying vec3 vN; varying vec3 vV;
+      void main(){ vec4 wp = vec4(position,1.0);
+        #ifdef USE_INSTANCING
+          wp = instanceMatrix * wp; vN = normalize(normalMatrix * mat3(instanceMatrix) * normal);
+        #else
+          vN = normalize(normalMatrix * normal);
+        #endif
+        vec4 mv = modelViewMatrix * wp; vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }`,
+    fragmentShader:`uniform vec3 uColor; uniform float uPower, uBase, uRim, uFade; varying vec3 vN; varying vec3 vV;
+      void main(){ float f = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), uPower);
+        vec3 col = uColor * (0.55 + 0.9*f) + vec3(1.0)*0.35*pow(f,4.0);
+        gl_FragColor = vec4(col, (uBase + uRim*f) * uFade); }`,
+    transparent:true, depthWrite:false, side:THREE.FrontSide });
+}
+const m4 = new THREE.Matrix4(), q4 = new THREE.Quaternion(), v3 = new THREE.Vector3(), s3 = new THREE.Vector3();
+
+// ================= scene A: muscle-cell field with glucose drifting between cells =================
+const sceneA = new THREE.Scene(); sceneA.add(new THREE.AmbientLight(0xffffff, 1));
+const rA = mulberry32(777), NC = 60, cellMat = fresnelMat(C.cell), nucMat = fresnelMat(C.nucleus, {power:1.4, base:0.35, rim:0.6});
+const cells = new THREE.InstancedMesh(new THREE.SphereGeometry(1,40,28), cellMat, NC), nucs = new THREE.InstancedMesh(new THREE.SphereGeometry(1,28,20), nucMat, NC);
+const CELL = Array.from({length:NC}, (_,i) => i===0 ? {x:0,y:0,z:0,r:2.4,ph:0,sx:1.5,sy:0.8} :
+  ({x:(rA()-0.5)*44, y:(rA()-0.5)*26, z:-rA()*40+4, r:1.4+rA()*1.4, ph:rA()*6.28, sx:1.3+rA()*0.4, sy:0.7+rA()*0.2}));   // elongated: muscle fibres
+sceneA.add(cells, nucs);
+const glucA = new THREE.InstancedMesh(new THREE.TorusGeometry(0.16, 0.05, 6, 6), new THREE.MeshBasicMaterial({color:C.glucose, toneMapped:false}), 260);
+const GA = Array.from({length:260}, () => ({x:(rA()-0.5)*30, y:(rA()-0.5)*18, z:-rA()*24+8, ph:rA()*6.28}));
+sceneA.add(glucA);
+function updateA(t){
+  CELL.forEach((c,i) => { const wob = 1 + 0.04*Math.sin(t*1.3 + c.ph);
+    v3.set(c.x + Math.sin(t*0.25+c.ph)*0.6, c.y + Math.cos(t*0.2+c.ph)*0.5, c.z); q4.setFromEuler(new THREE.Euler(0, 0, c.ph*0.15));
+    s3.set(c.r*c.sx*wob, c.r*c.sy/wob, c.r); m4.compose(v3,q4,s3); cells.setMatrixAt(i,m4);
+    s3.set(c.r*0.4, c.r*0.26, c.r*0.3); m4.compose(v3,q4,s3); nucs.setMatrixAt(i,m4); });
+  cells.instanceMatrix.needsUpdate = nucs.instanceMatrix.needsUpdate = true;
+  GA.forEach((g,i) => { v3.set(g.x + Math.sin(t*0.9+g.ph)*0.5, g.y + Math.cos(t*0.7+g.ph*1.3)*0.5, g.z); q4.setFromEuler(new THREE.Euler(t+g.ph, g.ph, 0)); s3.set(1,1,1); m4.compose(v3,q4,s3); glucA.setMatrixAt(i,m4); });
+  glucA.instanceMatrix.needsUpdate = true;
+}
+
+// ================= scene B: one patch of muscle-cell membrane =================
+const sceneB = new THREE.Scene(); sceneB.fog = new THREE.Fog('#06262E', 26, 60);
+sceneB.add(new THREE.HemisphereLight(0xffe6ee, 0x0a2a33, 1.1));
+const keyL = new THREE.DirectionalLight(0xfff3e6, 2.0); keyL.position.set(-6,10,8); sceneB.add(keyL);
+const rimL = new THREE.DirectionalLight(0x7fe9ff, 1.6); rimL.position.set(6,2,-10); sceneB.add(rimL);
+const lowL = new THREE.DirectionalLight(0xffc6e0, 0.9); lowL.position.set(2,-8,6); sceneB.add(lowL);   // lights the underside when the camera goes inside
+const MW = 30, MD = 14;
+const surfY = (x,z) => 0.3*Math.sin(x*0.25) + 0.2*Math.cos(z*0.35 + x*0.1);
+const nx = 48, nz = 22, NH = nx*nz*2;   // ~2100 heads: enough to read as a sheet, cheap enough for CPU WebGL
+const heads = new THREE.InstancedMesh(new THREE.SphereGeometry(0.27,10,7), new THREE.MeshLambertMaterial({color:C.lipid}), NH);
+const HP = [];
+for (let a = 0; a < nx; a++) for (let b = 0; b < nz; b++) for (const side of [1,-1]){ const x = (a/(nx-1)-0.5)*MW + (b%2)*0.25, z = (b/(nz-1)-0.5)*MD; HP.push([x, surfY(x,z) + side*0.6, z]); }
+sceneB.add(heads);
+const core = new THREE.Mesh(new THREE.PlaneGeometry(MW, MD, 90, 40), new THREE.MeshStandardMaterial({color:C.core, roughness:0.8, transparent:true, opacity:0.88, side:THREE.DoubleSide}));
+core.rotation.x = -Math.PI/2; { const p = core.geometry.attributes.position; for (let i = 0; i < p.count; i++){ const x = p.getX(i), z = -p.getY(i); p.setZ(i, surfY(x,z)); } core.geometry.computeVertexNormals(); }
+sceneB.add(core);
+// section cut: from the dive under the membrane on, the front of the bilayer (z > ZC) is removed so proteins read as spanning it
+const cutPlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 99); core.material.clippingPlanes = [cutPlane]; renderer.localClippingEnabled = true;
+const cutZ = t => lerp(8, 1.0, ease(seg(t, 12.2, 13.8)));
+// insulin receptors (teal vases spanning the bilayer, pocket on top)
+const RX = [[-5.0, -1.6], [5.0, -1.6]];
+const receptors = RX.map(([x,z]) => { const g = new THREE.Group();
+  const prof = [[0,-1.6],[0.9,-1.5],[1.1,-0.6],[0.8,0.2],[1.05,1.0],[0.75,1.5],[0.45,1.25],[0,1.2]].map(([r,y]) => new THREE.Vector2(r,y));
+  const mat = new THREE.MeshStandardMaterial({color:C.receptor, roughness:0.4, emissive:C.receptorOn, emissiveIntensity:0});
+  g.add(new THREE.Mesh(new THREE.LatheGeometry(prof, 48), mat)); g.position.set(x, surfY(x,z) + 0.2, z); sceneB.add(g); return {g, mat, x, z}; });
+const pocket = i => V(RX[i][0], surfY(RX[i][0], RX[i][1]) + 0.2 + 1.45, RX[i][1]);
+// insulin: two linked chains (A and B) as fused blobs, distinct from glucose rings
+function makeInsulin(){ const g = new THREE.Group(), m = new THREE.MeshStandardMaterial({color:C.insulin, roughness:0.35, emissive:C.insulin, emissiveIntensity:0.25});
+  for (const [x,y,r] of [[-0.35,0,0.34],[0.05,0.12,0.3],[0.4,-0.02,0.28],[-0.1,-0.32,0.26],[0.28,-0.36,0.24]]){ const s = new THREE.Mesh(new THREE.SphereGeometry(r,20,14), m); s.position.set(x,y,0); g.add(s); }
+  sceneB.add(g); return g; }
+const insulins = [makeInsulin(), makeInsulin()];
+// GLUT4 transporters: violet barrels with a central channel; they ride up inside vesicles and fuse into the membrane
+const GX = [[-8.0, 1.0], [-2.2, 1.6], [2.4, 1.2], [8.2, 1.4]];
+const glutMat = new THREE.MeshStandardMaterial({color:C.glut, roughness:0.35, emissive:C.glut, emissiveIntensity:0.15, transparent:true, opacity:0.78, depthWrite:false});   // see-through so glucose in the channel shows
+const gluts = GX.map(([x,z]) => { const g = new THREE.Group();
+  const outer = new THREE.LatheGeometry([[0.42,-1.1],[0.78,-1.0],[0.9,0],[0.78,1.0],[0.42,1.1],[0.42,-1.1]].map(([r,y]) => new THREE.Vector2(r,y)), 40);
+  g.add(new THREE.Mesh(outer, glutMat)); sceneB.add(g); return g; });
+const vesMat = fresnelMat(C.vesicle, {power:2.0, base:0.06, rim:0.85});
+const vesicles = GX.map(() => { const m = new THREE.Mesh(new THREE.SphereGeometry(1.25, 40, 28), vesMat.clone()); sceneB.add(m); return m; });
+// glucose rings (pale gold)
+const glucGeo = new THREE.TorusGeometry(0.26, 0.085, 6, 6), glucMat = new THREE.MeshStandardMaterial({color:C.glucose, roughness:0.3, emissive:C.glucose, emissiveIntensity:0.35});
+const NG = 30, rG = mulberry32(31);
+const GL = Array.from({length:NG}, (_,i) => ({ x:(rG()-0.5)*24, y:1.9 + rG()*4.2, z:(rG()-0.5)*7, ph:rG()*6.28, sp:0.5 + rG()*0.5, mesh:(() => { const m = new THREE.Mesh(glucGeo, glucMat); sceneB.add(m); return m; })() }));
+// entries: [glucose index, transporter, time through the channel] for the normal and the weak-response episode
+const ENTER_N = [[0,0,21.2],[5,1,21.6],[9,2,21.9],[14,3,22.3],[2,1,22.8],[7,0,23.2],[11,3,23.5],[17,2,23.9],[20,0,24.3],[23,1,24.6],[3,2,25.0],[26,3,25.3],[12,1,25.7],[29,0,26.0]];
+const ENTER_R = [[5,1,30.0],[9,1,31.2]];
+const pulseMat = new THREE.MeshBasicMaterial({color:C.signal, transparent:true, toneMapped:false});
+const pulses = Array.from({length:10}, () => { const m = new THREE.Mesh(new THREE.SphereGeometry(0.2,14,10), pulseMat.clone()); sceneB.add(m); return m; });
+const debris = new THREE.InstancedMesh(new THREE.SphereGeometry(0.07,8,6), new THREE.MeshBasicMaterial({color:'#BFF5EC', transparent:true, opacity:0.32}), 220);
+{ const r = mulberry32(5); for (let i = 0; i < 220; i++){ m4.makeTranslation((r()-0.5)*44, r()*22-11, (r()-0.5)*26); debris.setMatrixAt(i, m4); } } sceneB.add(debris);
+
+// episode state: normal (insulin works) until 26.3, then the weak response replay
+function episode(t){
+  if (t < 26.3) return { insArr:[11.2, 12.0], strength:1, ves:[[15.0,17.6],[15.6,18.2],[16.2,18.8],[16.8,19.4]], enter:ENTER_N, pulseT:[11.4, 13.0] };
+  return { insArr:[27.4, 27.9], strength:0.3, ves:[[28.0,29.6],[99,99],[99,99],[99,99]], enter:ENTER_R, pulseT:[27.6, 28.6] };
+}
+const glutHome = k => V(GX[k][0], surfY(GX[k][0], GX[k][1]), GX[k][1]);
+function wander(g, t){ return V(g.x + Math.sin(t*0.35*g.sp + g.ph)*1.6, g.y + Math.sin(t*0.6*g.sp + g.ph*1.7)*0.9, g.z + Math.cos(t*0.4*g.sp + g.ph)*1.2); }
+function updateB(t){
+  const ep = episode(t), reset = t >= 26.3, ZC = cutZ(t); cutPlane.constant = ZC;
+  // insulin approach and bind
+  const bound = [false, false];
+  insulins.forEach((m, i) => { const arr = ep.insArr[i], from = V(RX[i][0] + (i ? 6 : -6), 8.5, RX[i][1] + 3), to = pocket(i).add(V(0, 0.3, 0));
+    const u = easeOut(seg(t, arr - 2.2, arr)); m.position.copy(from.clone().lerp(to, u)); m.position.y += Math.sin(t*2.5 + i)*0.15*(1 - u);
+    m.rotation.set(0.4*(1 - u), t*0.5*(1 - u) + i, 0.2); m.visible = t > arr - 2.6 && !(reset && t < 26.6); if (t >= arr) bound[i] = true; });
+  receptors.forEach((r, i) => { const on = bound[i] ? (0.35 + 0.2*Math.sin(t*6)) * (0.4 + 0.6*ep.strength) : 0; r.mat.emissiveIntensity = on; r.mat.color.set(bound[i] ? C.receptorOn : C.receptor); });
+  // signal pulses travel from the receptors down toward the vesicles (weaker and fewer in the resistant replay)
+  pulses.forEach((m, k) => { const i = k % 2, t0 = ep.pulseT[i] + Math.floor(k/2)*0.35, life = 2.4, u = (t - t0)/life;
+    const n = ep.strength < 1 ? 4 : 10; m.visible = k < n && u > 0 && u < 1 && bound[i];
+    const tgt = glutHome(k % 4).add(V(0, -6.5, 0)), src = pocket(i).add(V(0, -3.2, 0));
+    m.position.copy(src.clone().lerp(tgt, easeOut(clamp(u)))); m.material.opacity = (1 - u) * (0.4 + 0.6*ep.strength); });
+  // vesicles rise from deep inside, dock, fuse (shrink into the membrane) and leave GLUT4 standing in the bilayer
+  const fusedK = [0,0,0,0];
+  GX.forEach((_, k) => { const [t0, t1] = ep.ves[k], home = glutHome(k), v = vesicles[k], g = gluts[k];
+    const rise = easeOut(seg(t, t0, t1)), fuse = ease(seg(t, t1, t1 + 0.9)), fused = reset && t < 26.6 ? 0 : fuse;
+    const deep = home.clone().add(V(k % 2 ? 1.4 : -1.4, -9.5, 0)), dock = home.clone().add(V(0, -1.95, 0));
+    const p = deep.clone().lerp(dock, rise);
+    v.position.copy(p).add(V(0, fuse*1.2, 0)); v.scale.setScalar(lerp(1, 0.05, fuse)); v.material.uniforms.uFade.value = (1 - fuse) * seg(t, t0 - 0.6, t0);
+    v.visible = t > t0 - 0.6 && fuse < 0.99;
+    g.position.copy(p.clone().add(V(0, 1.05, 0)).lerp(home, fuse)); g.rotation.set(0, 0, 0); g.visible = t > t0 - 0.6 && t0 < 90;
+    fusedK[k] = fused; });
+  // hide lipid heads where a transporter now sits
+  for (let i = 0; i < NH; i++){ const [x,y,z] = HP[i]; let s = 1;
+    if (z > ZC) s = 0;
+    GX.forEach(([gx,gz], k) => { if (fusedK[k] > 0.4 && (x-gx)**2 + (z-gz)**2 < 0.95) s = 0; });
+    m4.compose(v3.set(x, y, z), q4.identity(), s3.setScalar(s)); heads.setMatrixAt(i, m4); }
+  heads.instanceMatrix.needsUpdate = true;
+  // glucose: wander above the membrane, bounce off it; assigned ones funnel through a fused transporter
+  GL.forEach((g, i) => { const e = ep.enter.find(x => x[0] === i), m = g.mesh; let p = wander(g, t), vis = true;
+    if (e){ const [, k, te] = e, home = glutHome(k), start = wander(g, te - 1.8), mouth = home.clone().add(V(0, 1.6, 0)), out = home.clone().add(V(0, -1.6, 0));
+      const drift = home.clone().add(V((i % 3 - 1)*1.6, -6.5, (i % 2 ? 1.2 : -1.2)));
+      if (t > te - 1.8){ if (t < te - 0.5) p = start.lerp(mouth, ease(seg(t, te - 1.8, te - 0.5))); else if (t < te) p = mouth.lerp(out, seg(t, te - 0.5, te)); else p = out.lerp(drift, easeOut(seg(t, te, te + 2.6))); }
+      if (reset && t < 26.6) vis = false; }
+    m.position.copy(p); m.rotation.set(t*0.7 + g.ph, g.ph, t*0.4); m.visible = vis; });
+}
+
+// ================= camera rigs =================
+const RIGS = [
+  null,
+  t => ({ p: V(lerp(-1.0, 2.0, ease(seg(t, 3.1, 10))), lerp(8.0, 6.4, ease(seg(t, 3.1, 10))), lerp(19.5, 16.5, ease(seg(t, 3.1, 10)))), l: V(0, 1.0, 0) }),
+  t => { const k = ease(seg(t, 12.4, 14.8)); return { p: V(lerp(9.0, 1.5, k), lerp(4.2, -7.5, k), lerp(10.5, 15.5, k)), l: V(lerp(4.0, 0.5, k), lerp(1.4, -3.0, k), lerp(-1.0, 0, k)) }; },
+  t => ({ p: V(lerp(-1.5, 1.0, ease(seg(t, 20.4, 26.3))), 1.2, lerp(19.5, 18.0, ease(seg(t, 20.4, 26.3)))), l: V(0, -0.6, 0) }),
+  t => ({ p: V(lerp(-1.0, 0.8, ease(seg(t, 26.3, 32.5))), 1.2, lerp(19.0, 17.8, ease(seg(t, 26.3, 32.5)))), l: V(0, -0.6, 0) }),
+  t => { const k = ease(seg(t, 32.3, 36)); return { p: V(lerp(0.8, 0, k), lerp(1.2, 13.5, k), lerp(17.8, 27, k)), l: V(0, lerp(-0.6, 0, k), 0) }; },
+];
+const BL = [[null], [9.6, 10.8], [19.8, 21.0], [26.3, 26.3], [32.3, 32.3]];   // blend windows 1>2, 2>3, 3>4 (cut on the dip), 4>5
+function rigAt(t){
+  const idx = t < 10.8 ? 1 : t < 21.0 ? 2 : t < 26.3 ? 3 : t < 32.3 ? 4 : 5;
+  let r = RIGS[idx](t); const b = BL[idx];
+  if (b && b[0] !== null && idx < 5 && t > b[0] && b[1] > b[0]){ const n = RIGS[idx + 1](t), k = ease(seg(t, b[0], b[1])); r = { p: r.p.lerp(n.p, k), l: r.l.lerp(n.l, k) }; }
+  return r;
+}
+
+// ================= overlay =================
+function project(v){ const p = v.clone().project(camera); return {x:(p.x*0.5+0.5)*W, y:(-p.y*0.5+0.5)*H, ok: p.z < 1}; }
+let TEXTS = [];
+function text(str, x, y, {size=34, weight=600, color=C.text, align='left', alpha=1, spacing=0, role}={}){
+  if (alpha <= 0.01) return 0; g2.save(); g2.globalAlpha = alpha; g2.font = `${weight} ${size}px ${FONT}`; g2.fillStyle = color; g2.textAlign = align; g2.textBaseline = 'middle'; g2.letterSpacing = spacing + 'px';
+  g2.shadowColor = 'rgba(0,0,0,0.6)'; g2.shadowBlur = 10; g2.fillText(str, x, y); const w = g2.measureText(str).width; g2.restore();
+  const x0 = align === 'center' ? x - w/2 : align === 'right' ? x - w : x; if (alpha >= 0.45) TEXTS.push({text:str, x:x0, y:y - size*0.6, w, h:size*1.2, role}); return w;
+}
+function callout(world, lx, ly, str, alpha){
+  if (alpha <= 0.01) return; const a = project(world); if (!a.ok || a.x < -40 || a.x > W + 40 || a.y < -40 || a.y > H + 40) return; const u = easeOut(clamp(alpha*1.4));
+  lx = clamp(lx, SAFE.l, SAFE.r); ly = clamp(ly, SAFE.t + 40, CCB - 40); const right = lx > a.x;
+  g2.save(); g2.globalAlpha = alpha; g2.strokeStyle = C.leader; g2.lineWidth = 3; g2.beginPath(); g2.moveTo(a.x, a.y); g2.lineTo(lerp(a.x, lx, u), lerp(a.y, ly, u)); g2.stroke();
+  g2.fillStyle = C.leader; g2.beginPath(); g2.arc(a.x, a.y, 7, 0, Math.PI*2); g2.fill(); g2.restore();
+  const size = PORTRAIT ? 40 : 38; g2.save(); g2.font = `600 ${size}px ${FONT}`; const w = g2.measureText(str).width; g2.restore();
+  // label sits on a short shelf at the leader's end, never across the leader: shift it sideways to stay in the safe area
+  let x0 = right ? lx : lx - w; x0 = clamp(x0, SAFE.l, SAFE.r - w);
+  g2.save(); g2.globalAlpha = alpha * clamp(u * 1.5 - 0.5); g2.strokeStyle = C.leader; g2.lineWidth = 3; g2.beginPath(); g2.moveTo(lx, ly); g2.lineTo(right ? Math.max(lx, x0 + w) : Math.min(lx, x0), ly); g2.stroke(); g2.restore();
+  text(str, x0, ly < a.y ? ly - 14 : ly + size + 4, {size, alpha, align:'left'});   // label on the far side of the shelf from the leader
+}
+function bg(){ const g = g2.createRadialGradient(W/2, H*0.45, 0, W/2, H*0.5, Math.hypot(W,H)*0.6); g.addColorStop(0, C.bg0); g.addColorStop(1, C.bg1); g2.fillStyle = g; g2.fillRect(0,0,W,H); }
+function flash(color, a){ if (a <= 0) return; g2.save(); g2.globalAlpha = a; g2.fillStyle = color; g2.fillRect(0,0,W,H); g2.restore(); }
+
+function renderAt(t){
+  t = clamp(t, 0, DURATION - 1e-6); TEXTS = [];
+  g2.setTransform(1,0,0,1,0,0); g2.globalAlpha = 1; bg();
+  const TX = PORTRAIT ? W/2 : SAFE.l, AL = PORTRAIT ? 'center' : 'left';
+  if (t < 3.1){
+    updateA(t); const u = ease(seg(t, 0, 3.1));
+    camera.fov = PORTRAIT ? 50 : 36; camera.position.set(lerp(5, 0.3, u), lerp(2.5, 0.2, u), lerp(PORTRAIT ? 32 : 24, 4.0, Math.pow(u, 1.5))); camera.lookAt(0,0,0); camera.updateProjectionMatrix(); camera.updateMatrixWorld();
+    cellMat.uniforms.uFade.value = nucMat.uniforms.uFade.value = 1 - seg(t, 2.6, 3.1);
+    renderer.render(sceneA, camera); g2.drawImage(renderer.domElement, 0, 0, W, H);
+    const ta = seg(t, 0.5, 1.0);
+    text('ILLUSTRATIVE PHYSIOLOGY', TX, PORTRAIT ? 220 : 130, {size:26, weight:700, color:C.leader, align:AL, alpha:ta, spacing:4});
+    text('LOCKED OUT?', TX, PORTRAIT ? 300 : 210, {size:96, weight:800, align:AL, alpha:seg(t, 1.0, 1.5)});
+    text('Glucose', TX + (PORTRAIT ? 0 : 4), PORTRAIT ? 380 : 290, {size:40, weight:600, color:C.glucose, align:AL, alpha:seg(t, 1.5, 1.9)});
+    flash(C.cell, seg(t, 2.6, 3.1) * 0.85);
+  } else {
+    updateB(t); const r = rigAt(t);
+    camera.fov = PORTRAIT ? 56 : 36; camera.position.copy(r.p); camera.lookAt(r.l); camera.updateProjectionMatrix(); camera.updateMatrixWorld();
+    renderer.render(sceneB, camera); g2.drawImage(renderer.domElement, 0, 0, W, H);
+    flash(C.cell, (1 - seg(t, 3.1, 3.7)) * 0.85);
+    flash('#0B3A45', Math.max(0, 1 - Math.abs(t - 26.35)/0.35) * 0.95);           // dip to reset for the replay
+    // A1/A2 hook words carry over, then setup labels
+    text('LOCKED OUT?', TX, PORTRAIT ? 300 : 210, {size:96, weight:800, align:AL, alpha:1 - seg(t, 4.4, 5.0)});
+    text('Glucose', TX + (PORTRAIT ? 0 : 4), PORTRAIT ? 380 : 290, {size:40, weight:600, color:C.glucose, align:AL, alpha:1 - seg(t, 4.4, 5.0)});
+    const la = (a, b) => seg(t, a, a + 0.5) * (1 - seg(t, b, b + 0.4));
+    callout(GL[4].mesh.position.clone(), PORTRAIT ? W*0.25 : W*0.26, PORTRAIT ? H*0.22 : H*0.2, 'Glucose', la(5.4, 9.6));
+    callout(V(9.5, surfY(9.5, 4) + 0.6, 4), PORTRAIT ? W*0.75 : W*0.8, PORTRAIT ? H*0.62 : H*0.74, 'Cell membrane', la(6.2, 9.6));
+    callout(pocket(1).add(V(0.9, -1.2, 0)), PORTRAIT ? W*0.8 : W*0.74, PORTRAIT ? H*0.3 : H*0.22, 'Insulin receptor', la(7.8, 12.2));
+    callout(insulins[1].position.clone(), PORTRAIT ? W*0.25 : W*0.36, PORTRAIT ? H*0.25 : H*0.16, 'Insulin', la(10.4, 12.6) * (insulins[1].visible ? 1 : 0));
+    // A3: below the membrane
+    text('INSIDE THE CELL', TX, PORTRAIT ? 260 : 150, {size:30, weight:700, color:C.leader, align:AL, alpha:seg(t, 13.8, 14.3) * (1 - seg(t, 16.6, 17.0)), spacing:4});
+    callout(vesicles[1].position.clone().add(V(-1.0, -0.4, 0.6)), PORTRAIT ? W*0.22 : W*0.2, PORTRAIT ? H*0.62 : H*0.66, 'Vesicle', la(15.6, 19.6) * (vesicles[1].visible ? 1 : 0));
+    callout(gluts[2].position.clone().add(V(0.6, 0.3, 0.5)), PORTRAIT ? W*0.8 : W*0.8, PORTRAIT ? H*0.6 : H*0.62, 'GLUT4 transporter', la(17.0, 20.2));
+    // A4 turn
+    const t4 = seg(t, 21.2, 21.8) * (1 - seg(t, 25.9, 26.2));
+    text('INSULIN MOVES', TX, PORTRAIT ? 260 : 150, {size:72, weight:800, align:AL, alpha:t4});
+    text('THE DOORS', TX, PORTRAIT ? 340 : 226, {size:72, weight:800, color:C.glut, align:AL, alpha:seg(t, 22.0, 22.6) * (1 - seg(t, 25.9, 26.2))});
+    callout(gluts[3].position.clone().add(V(0.8, 0.6, 0.6)), PORTRAIT ? W*0.8 : W*0.84, PORTRAIT ? H*0.36 : H*0.2, 'GLUT4', la(20.8, 25.8));
+    // A5 payoff: weak response
+    const t5 = seg(t, 26.8, 27.4) * (1 - seg(t, 32.0, 32.4));
+    text('INSULIN RESISTANCE', TX, PORTRAIT ? 260 : 150, {size:66, weight:800, color:C.warn, align:AL, alpha:t5});
+    text('simplified', TX + (PORTRAIT ? 0 : 4), PORTRAIT ? 330 : 214, {size:30, weight:500, color:C.sub, align:AL, alpha:t5});
+    text('Same insulin. Weaker signal.', TX + (PORTRAIT ? 0 : 4), PORTRAIT ? 380 : 266, {size:38, weight:600, color:C.text, align:AL, alpha:seg(t, 28.0, 28.5) * (1 - seg(t, 32.0, 32.4))});
+    const outside = seg(t, 30.4, 31.0) * (1 - seg(t, 32.0, 32.4));
+    if (outside > 0){ const p = { x: PORTRAIT ? W/2 : W*0.72, y: PORTRAIT ? 470 : SAFE.t + 110 }; text('Glucose stays outside', p.x, p.y, {size:38, weight:700, color:C.glucose, align:'center', alpha:outside}); }
+    // A6 out
+    const t6 = seg(t, 33.0, 33.6);
+    if (t6 > 0){ const gy = g2.createLinearGradient(0, CCB - 230, 0, H); gy.addColorStop(0, 'rgba(4,26,33,0)'); gy.addColorStop(0.3, 'rgba(4,26,33,0.8)'); gy.addColorStop(1, 'rgba(4,26,33,0.8)');
+      g2.save(); g2.globalAlpha = t6 * (1 - seg(t, 35.4, 35.9)); g2.fillStyle = gy; g2.fillRect(0, CCB - 230, W, H - CCB + 230); g2.restore(); }
+    text('Educational, not medical advice', W/2, CCB - 120, {size:40, weight:700, align:'center', alpha:t6 * (1 - seg(t, 35.4, 35.9))});
+    text('Illustrative model, not to scale. Talk to a doctor about your health.', W/2, CCB - 66, {size:28, weight:500, color:C.sub, align:'center', alpha:seg(t, 33.4, 34.0) * (1 - seg(t, 35.4, 35.9))});
+  }
+  // persistent small disclaimer, top right (the bottom band belongs to the captions)
+  text('Schematic · not to scale · not medical advice', PORTRAIT ? W/2 : SAFE.r, PORTRAIT ? SAFE.t + 10 : SAFE.t + 14, {size:22, weight:500, color:C.sub, align:PORTRAIT ? 'center' : 'right', alpha:seg(t, 0.8, 1.4) * (1 - seg(t, 32.8, 33.2)), role:'watermark'});
+  const f = Math.max(1 - seg(t, 0, 0.35), seg(t, 35.5, 36)); if (f > 0){ g2.globalAlpha = f; g2.fillStyle = C.bg1; g2.fillRect(0,0,W,H); g2.globalAlpha = 1; }
+}
+const EV = [{t:0.3,sfx:'swell',gain:0.45},{t:1.0,sfx:'thud',gain:0.5},{t:2.6,sfx:'whoosh',gain:0.6},{t:5.4,sfx:'tick',gain:0.35},{t:6.2,sfx:'tick',gain:0.35},{t:7.8,sfx:'tick',gain:0.35},
+  {t:11.2,sfx:'click',gain:0.6},{t:12.0,sfx:'click',gain:0.6},{t:11.5,sfx:'chime',gain:0.3},{t:12.5,sfx:'whoosh',gain:0.45},
+  {t:18.5,sfx:'pop',gain:0.5},{t:19.1,sfx:'pop',gain:0.5},{t:19.7,sfx:'pop',gain:0.5},{t:20.3,sfx:'pop',gain:0.5},{t:21.2,sfx:'riser',gain:0.3},
+  {t:26.2,sfx:'whoosh',gain:0.5},{t:27.4,sfx:'click',gain:0.45},{t:30.5,sfx:'pop',gain:0.45},{t:30.4,sfx:'sub_drop',gain:0.5},{t:32.5,sfx:'swell',gain:0.4},{t:33.0,sfx:'chime',gain:0.35}];
+ENTER_N.forEach(([,,te]) => EV.push({t:te, sfx:'tick', gain:0.3}));
+window.__scene = { duration:DURATION, fps:FPS, width:W, height:H, renderAt,
+  ready:(async () => { if (document.fonts) { try { await Promise.race([document.fonts.load('800 80px Inter'), new Promise(r => setTimeout(r, 1500))]); } catch (e) {} } renderAt(0); })(),
+  events: EV, texts:(t) => { renderAt(t); return TEXTS.slice(); } };
+if (Q.get('capture') !== '1'){ const t0 = performance.now(); const loop = (n) => { renderAt(((n - t0)/1000) % DURATION); requestAnimationFrame(loop); }; requestAnimationFrame(loop); }
+</script>
+</body>
+</html>

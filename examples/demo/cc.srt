@@ -1,0 +1,57 @@
+1
+00:00:00,300 --> 00:00:03,000
+After a meal, glucose fills your blood.
+
+2
+00:00:03,200 --> 00:00:06,200
+But glucose barely crosses
+a cell's fatty membrane on its own.
+
+3
+00:00:06,200 --> 00:00:10,000
+Muscle cells carry receptors
+for a hormone: insulin.
+
+4
+00:00:10,200 --> 00:00:13,600
+Insulin, released by the pancreas,
+binds to its receptor.
+
+5
+00:00:13,800 --> 00:00:16,000
+Inside the cell,
+the signal is passed on.
+
+6
+00:00:16,000 --> 00:00:18,400
+Vesicles carry glucose transporters,
+called GLUT4,
+
+7
+00:00:18,400 --> 00:00:20,400
+to the surface, where they fuse
+into the membrane.
+
+8
+00:00:20,600 --> 00:00:22,800
+Now glucose has a way in.
+
+9
+00:00:22,800 --> 00:00:26,100
+Insulin doesn't carry sugar.
+It moves the doors.
+
+10
+00:00:26,800 --> 00:00:30,200
+In insulin resistance, cells respond
+weakly to the same signal.
+
+11
+00:00:30,200 --> 00:00:32,800
+Fewer doors arrive,
+and more glucose stays in the blood.
+
+12
+00:00:33,000 --> 00:00:35,800
+Illustrative and not to scale.
+Educational, not medical advice.
